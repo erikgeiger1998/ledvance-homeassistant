@@ -109,6 +109,9 @@ class LedvanceDevice:
     online: bool
     schema: list[dict[str, Any]] = field(default_factory=list)
     dps: dict[str, Any] = field(default_factory=dict)  # DPS id (str) -> value
+    # resource metadata: resource_id, device_serial, resource_type,
+    # global_status, channel_no, is_camera
+    meta: dict[str, Any] = field(default_factory=dict)
 
     # --- schema helpers ---
     def _id(self, *codes: str) -> tuple[str | None, str | None]:
@@ -301,7 +304,10 @@ class LedvanceDevice:
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
-_ID_KEYS = ("deviceId", "device_id", "devId", "id", "uuid", "iotId", "did")
+_ID_KEYS = (
+    "deviceId", "device_id", "resourceId", "deviceSerial", "id",
+    "devId", "uuid", "iotId", "did",
+)
 _NAME_KEYS = ("name", "deviceName", "device_name")
 _ONLINE_KEYS = ("online", "isOnline", "is_online", "onlineStatus")
 _STATUS_KEYS = ("status", "dps", "state", "properties", "statusMap", "dpStatus")
@@ -374,6 +380,7 @@ class LedvanceCloudClient:
         self._diag_families: set[str] = set()
         self._warned_devices: set[str] = set()
         self._last_counts: tuple[int, int] | None = None
+        self._sample_logged = False
 
     # =====================================================================
     # PROTOCOL LAYER - swap here if endpoints / headers change
@@ -390,6 +397,25 @@ class LedvanceCloudClient:
     @staticmethod
     def _unwrap(body: Any) -> Any:
         """Strip an optional {code, msg, data} envelope; detect auth errors."""
+        if (
+            isinstance(body, dict)
+            and "code" not in body
+            and isinstance(body.get("meta"), dict)
+            and "code" in body["meta"]
+        ):
+            # {"meta": {"code", "message"}, "<payload key>": ...} envelope
+            meta = body["meta"]
+            code = meta.get("code")
+            msg = str(meta.get("message") or "")
+            if str(code).lower() in ("0", "200", "success", "ok"):
+                return body
+            probe = f"{code} {msg}".lower()
+            if str(code) in ("401", "403") or any(
+                w in probe for w in ("unauthor", "session", "token", "expired", "forbidden")
+            ):
+                raise LedvanceAuthError(f"{code}: {msg}")
+            # Unknown success code: do not fail, let the payload be parsed.
+            return body
         if not isinstance(body, dict) or "code" not in body:
             return body
         code = body.get("code")
@@ -512,14 +538,32 @@ class LedvanceCloudClient:
                 if isinstance(s, dict) and "code" in s
             }
         online = _first(item, _ONLINE_KEYS)
+        # Resource items: unique per channel of a physical device.
+        channel = item.get("channelNo")
+        try:
+            channel_no = int(channel) if channel is not None else 0
+        except (TypeError, ValueError):
+            channel_no = 0
+        unique_id = f"{dev_id}_{channel_no}" if channel_no > 0 else str(dev_id)
+        meta = {
+            "resource_id": item.get("resourceId"),
+            "device_serial": item.get("deviceSerial"),
+            "resource_type": item.get("resourceType"),
+            "global_status": item.get("globalStatus"),
+            "channel_no": channel_no,
+            "is_camera": item.get("isCamera"),
+        }
         return LedvanceDevice(
-            device_id=str(dev_id),
+            device_id=unique_id,
             gateway_id=str(dev_id),
             name=str(_first(item, _NAME_KEYS) or dev_id),
             category=self._category(item, status),
+            # globalStatus semantics are unknown, so it is only preserved in
+            # meta; explicit online flags are honoured when present.
             online=True if online is None else _truthy(online),
             schema=[],
             dps=status,
+            meta=meta,
         )
 
     async def async_get_devices(self) -> dict[str, LedvanceDevice]:
@@ -530,10 +574,14 @@ class LedvanceCloudClient:
             self._last_discovery = now
 
         devices: dict[str, LedvanceDevice] = {}
+        raw_items: list[dict[str, Any]] = []
+        last_data: Any = None
         for family_id in self._family_ids:
             await self._async_diagnose_family(family_id)
             data = await self._get(PATH_FAMILY_DEVICES, {"familyId": family_id})
+            last_data = data
             for item in _extract_list(data):
+                raw_items.append(item)
                 device = self._parse_device(item)
                 if device is None:
                     continue
@@ -549,6 +597,28 @@ class LedvanceCloudClient:
                         )
                 devices[device.device_id] = device
 
+        entities = sum(d.category != CATEGORY_UNSUPPORTED for d in devices.values())
+        if (not devices or not entities) and not self._sample_logged:
+            self._sample_logged = True
+            histogram: dict[str, int] = {}
+            for it in raw_items:
+                key = (
+                    f"resourceType={it.get('resourceType')} "
+                    f"isCamera={it.get('isCamera')} channelNo>0="
+                    f"{bool((it.get('channelNo') or 0) > 0) if isinstance(it.get('channelNo'), (int, float)) else None}"
+                )
+                histogram[key] = histogram.get(key, 0) + 1
+            _LOGGER.warning(
+                "Ledvance: no entities could be created. %s response shape=%s; "
+                "sample item keys/types=%s; item kinds=%s",
+                PATH_FAMILY_DEVICES,
+                _shape(last_data),
+                {str(k): type(v).__name__ for k, v in raw_items[0].items()}
+                if raw_items
+                else None,
+                histogram,
+            )
+
         counts = (len(self._family_ids), len(devices))
         if counts != self._last_counts:
             self._last_counts = counts
@@ -556,7 +626,7 @@ class LedvanceCloudClient:
                 "Ledvance: parsed %d family(ies) and %d device(s) (%d with entities)",
                 counts[0],
                 counts[1],
-                sum(d.category != CATEGORY_UNSUPPORTED for d in devices.values()),
+                entities,
             )
         return devices
 
