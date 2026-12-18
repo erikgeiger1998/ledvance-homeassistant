@@ -23,6 +23,7 @@ import colorsys
 from dataclasses import dataclass, field
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -171,9 +172,12 @@ class LedvanceDevice:
 
     # --- state ---
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
+        """On/off state, or None when the cloud reports no switch value."""
         sw = self._switch_id
-        return _truthy(self.dps.get(sw)) if sw else False
+        if sw is None or sw not in self.dps:
+            return None
+        return _truthy(self.dps[sw])
 
     @property
     def in_color_mode(self) -> bool:
@@ -360,6 +364,75 @@ def _extract_list(data: Any) -> list[dict[str, Any]]:
     return []
 
 
+_JOIN_KEYS = ("deviceSerial", "deviceId", "resourceId")
+_LIGHT_TOKENS = frozenset(
+    {"light", "lights", "lighting", "lamp", "bulb", "led", "dimmer", "strip"}
+)
+_SWITCH_TOKENS = frozenset({"switch", "plug", "socket", "outlet", "relay", "power"})
+
+
+def _dict_list(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return [x for x in value if isinstance(x, dict)]
+    return []
+
+
+def _join_resources(data: Any) -> list[dict[str, Any]] | None:
+    """Join ``resources`` and ``deviceInfos`` by deviceSerial (or id fallbacks).
+
+    Returns None when the response does not have that layout. Items that only
+    exist on one side are kept, so nothing is silently dropped.
+    """
+    if not isinstance(data, dict) or not (
+        isinstance(data.get("resources"), list)
+        or isinstance(data.get("deviceInfos"), list)
+    ):
+        return None
+    resources = _dict_list(data.get("resources"))
+    infos = _dict_list(data.get("deviceInfos"))
+
+    by_key: dict[str, dict[str, Any]] = {}
+    for info in infos:
+        for key_name in _JOIN_KEYS:
+            if info.get(key_name) is not None:
+                by_key.setdefault(str(info[key_name]), info)
+
+    used: set[int] = set()
+    merged: list[dict[str, Any]] = []
+    for res in resources:
+        info = next(
+            (
+                by_key[str(res[k])]
+                for k in _JOIN_KEYS
+                if res.get(k) is not None and str(res[k]) in by_key
+            ),
+            None,
+        )
+        item = dict(res)
+        if info is not None:
+            used.add(id(info))
+            for key, value in info.items():
+                if key == "status":
+                    item["deviceStatus"] = value  # keep apart from DPS status
+                elif item.get(key) is None:
+                    item[key] = value
+        merged.append(item)
+    for info in infos:
+        if id(info) not in used:
+            item = dict(info)
+            if "status" in item:
+                item["deviceStatus"] = item.pop("status")
+            merged.append(item)
+    return merged
+
+
+def _tokens(*values: Any) -> set[str]:
+    return {
+        t for v in values if v is not None
+        for t in re.split(r"[^a-z0-9]+", str(v).lower()) if t
+    }
+
+
 class LedvanceCloudClient:
     """Cloud client authenticated by a ``sessionid`` JWT."""
 
@@ -381,6 +454,7 @@ class LedvanceCloudClient:
         self._warned_devices: set[str] = set()
         self._last_counts: tuple[int, int] | None = None
         self._sample_logged = False
+        self._kinds_logged = False
 
     # =====================================================================
     # PROTOCOL LAYER - swap here if endpoints / headers change
@@ -505,19 +579,29 @@ class LedvanceCloudClient:
 
     @staticmethod
     def _category(item: dict[str, Any], status: dict[str, Any]) -> str:
+        # Cameras are not controllable lights/plugs.
+        if item.get("isCamera") in (1, True, "1", "true"):
+            return CATEGORY_UNSUPPORTED
         codes = set(status)
         if codes & set(_BRIGHT_CODES + _TEMP_CODES + _COLOUR_CODES) or "switch_led" in codes:
             return CATEGORY_LIGHT
         if any(str(c).startswith("switch") for c in codes):
             return CATEGORY_SWITCH
-        text = " ".join(
-            str(item.get(k, "")) for k in ("category", "productType", "type", "deviceType")
-        ).lower()
-        if any(w in text for w in ("light", "bulb", "lamp", "led")):
+        raw = [
+            item.get(k)
+            for k in (
+                "deviceCategory", "resourceCategory", "deviceType", "catId",
+                "category", "productType", "type",
+            )
+        ]
+        tokens = _tokens(*raw)
+        text = " ".join(str(v).lower() for v in raw if v is not None)
+        if tokens & _LIGHT_TOKENS or any(w in text for w in ("light", "lamp", "bulb")):
             return CATEGORY_LIGHT
-        if any(w in text for w in ("plug", "socket", "outlet", "switch")):
+        if tokens & _SWITCH_TOKENS or any(w in text for w in ("plug", "socket", "outlet")):
             return CATEGORY_SWITCH
-        return CATEGORY_UNSUPPORTED
+        # Unknown kind: never leave a device without an entity.
+        return CATEGORY_SWITCH
 
     def _parse_device(self, item: dict[str, Any]) -> LedvanceDevice | None:
         dev_id = _first(item, _ID_KEYS)
@@ -552,6 +636,15 @@ class LedvanceCloudClient:
             "global_status": item.get("globalStatus"),
             "channel_no": channel_no,
             "is_camera": item.get("isCamera"),
+            "device_type": item.get("deviceType"),
+            "device_category": item.get("deviceCategory"),
+            "resource_category": item.get("resourceCategory"),
+            "cat_id": item.get("catId"),
+            "feature": item.get("feature"),
+            "version": item.get("version"),
+            "ext_infos": item.get("extInfos"),
+            "offline_time": item.get("offlineTime"),
+            "device_status": item.get("deviceStatus"),
         }
         return LedvanceDevice(
             device_id=unique_id,
@@ -580,7 +673,8 @@ class LedvanceCloudClient:
             await self._async_diagnose_family(family_id)
             data = await self._get(PATH_FAMILY_DEVICES, {"familyId": family_id})
             last_data = data
-            for item in _extract_list(data):
+            joined = _join_resources(data)
+            for item in joined if joined is not None else _extract_list(data):
                 raw_items.append(item)
                 device = self._parse_device(item)
                 if device is None:
@@ -596,6 +690,26 @@ class LedvanceCloudClient:
                             {str(k): type(v).__name__ for k, v in item.items()},
                         )
                 devices[device.device_id] = device
+
+        if devices and not self._kinds_logged:
+            self._kinds_logged = True
+            kinds = sorted(
+                {
+                    (
+                        str(d.meta.get("device_category")),
+                        str(d.meta.get("resource_category")),
+                        str(d.meta.get("device_type")),
+                        str(d.meta.get("cat_id")),
+                    )
+                    for d in devices.values()
+                }
+            )
+            _LOGGER.warning(
+                "Ledvance: distinct (deviceCategory, resourceCategory, deviceType, "
+                "catId) seen across %d device(s): %s",
+                len(devices),
+                kinds,
+            )
 
         entities = sum(d.category != CATEGORY_UNSUPPORTED for d in devices.values())
         if (not devices or not entities) and not self._sample_logged:
