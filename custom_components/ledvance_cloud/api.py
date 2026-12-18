@@ -369,6 +369,9 @@ _LIGHT_TOKENS = frozenset(
     {"light", "lights", "lighting", "lamp", "bulb", "led", "dimmer", "strip"}
 )
 _SWITCH_TOKENS = frozenset({"switch", "plug", "socket", "outlet", "relay", "power"})
+_SENSOR_TOKENS = frozenset(
+    {"sensor", "detector", "contact", "motion", "pir", "smoke", "leak", "remote"}
+)
 
 
 def _dict_list(value: Any) -> list[dict[str, Any]]:
@@ -429,7 +432,11 @@ def _join_resources(data: Any) -> list[dict[str, Any]] | None:
 def _tokens(*values: Any) -> set[str]:
     return {
         t for v in values if v is not None
-        for t in re.split(r"[^a-z0-9]+", str(v).lower()) if t
+        # split CamelCase ("LightSource" -> "light source") before lower-casing
+        for t in re.split(
+            r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(v)).lower()
+        )
+        if t
     }
 
 
@@ -596,6 +603,10 @@ class LedvanceCloudClient:
         ]
         tokens = _tokens(*raw)
         text = " ".join(str(v).lower() for v in raw if v is not None)
+        # Sensors (e.g. ContactSensor, MotionDetector) report no on/off state and
+        # are not switches: no entity until a sensor platform is added.
+        if tokens & _SENSOR_TOKENS:
+            return CATEGORY_UNSUPPORTED
         if tokens & _LIGHT_TOKENS or any(w in text for w in ("light", "lamp", "bulb")):
             return CATEGORY_LIGHT
         if tokens & _SWITCH_TOKENS or any(w in text for w in ("plug", "socket", "outlet")):
