@@ -7,7 +7,7 @@ Only your SMART+ account email, password and region are needed - no IP addresses
 
 ## Installation
 
-**HACS:** HACS -> Integrations -> menu -> Custom repositories -> add `https://github.com/erikgeiger1998/ledvance-ha` (type: Integration), install, restart.
+**HACS:** HACS -> Integrations -> menu -> Custom repositories -> add `https://github.com/erikgeiger1998/ledvance-homeassistant` (type: Integration), install, restart.
 
 **Manual:** copy `custom_components/ledvance_cloud/` to `/config/custom_components/ledvance_cloud/` and restart Home Assistant.
 
