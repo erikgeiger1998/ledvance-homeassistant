@@ -307,6 +307,11 @@ class LedvanceCloudClient:
                 _LOGGER.debug("Logged in (bizType=%s), token valid %ss",
                               biz, data.get("expires_in"))
                 return
+            _LOGGER.debug(
+                "Auth response (bizType=%s, countryCode=%s): %s",
+                biz, self._country_code,
+                {k: v for k, v in data.items() if "token" not in k},
+            )
             last_error = str(data.get("errorMsg") or data.get("msg") or last_error)
             _LOGGER.debug("Login with bizType=%s failed: %s", biz, last_error)
         raise LedvanceAuthError(last_error)

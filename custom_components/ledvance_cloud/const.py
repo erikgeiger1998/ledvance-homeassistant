@@ -31,7 +31,7 @@ REGION_ENDPOINTS: dict[str, str] = {
 # Phone country code sent with the login (the gateway needs one). It only has
 # to be a valid code that routes to the right data centre for the region.
 REGION_COUNTRY_CODES: dict[str, str] = {
-    REGION_EU: "49",
+    REGION_EU: "40",
     REGION_US: "1",
 }
 
