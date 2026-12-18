@@ -1,19 +1,17 @@
-"""Async cloud client for LEDVANCE SMART+ (Tuya mobile API).
+"""Async cloud client for LEDVANCE SMART+ (LEDVANCE's own cloud).
 
-The login/signing scheme is the one used by the LEDVANCE SMART+ app and
-implemented by the MIT-licensed project
-https://github.com/buggedcom/hass-ledvance (see NOTICE). Summary:
+Protocol (observed from the iOS app via a proxy capture):
 
-* Every call is POST {endpoint}?a=<action>&v=<ver>&... with a HMAC-SHA256
-  signature ("sign") over selected parameters, optional form field postData.
-* Login: tuya.m.user.email.token.create -> RSA public key + token, then
-  tuya.m.user.email.password.login with the password encrypted as
-  textbook-RSA(md5(password)).
-* Session: "sid" from login; renewed silently with the refreshToken via
-  tuya.m.user.session.update.
-* Devices: tuya.m.location.list -> tuya.m.my.group.device.list ->
-  tuya.m.device.get (schema + DPS); state polling with tuya.m.device.dp.get;
-  control with tuya.m.device.dp.publish.
+* Base URL  https://eucloud.ledvanceiot.com
+* Headers   ``sessionid`` (JWT), ``appid``, ``content-type: application/json``
+            and the app's ``User-Agent``. No request signing.
+* GET /v3/family/list                                   -> families
+* GET /v3/family/{id}/detail                            -> family detail
+* GET /v3/devices/resources/family?familyId={id}        -> devices + state
+
+The exact JSON layout of the device responses has not been captured yet, so
+parsing below is deliberately tolerant. Controlling devices is NOT implemented:
+the control request has not been captured (see ``async_send_command``).
 
 Everything endpoint/protocol specific lives in the "PROTOCOL LAYER" section.
 """
@@ -23,13 +21,10 @@ from __future__ import annotations
 import asyncio
 import colorsys
 from dataclasses import dataclass, field
-import hashlib
-import hmac
 import json
 import logging
 import time
 from typing import Any
-import uuid
 
 import aiohttp
 
@@ -37,35 +32,18 @@ from .const import (
     CATEGORY_LIGHT,
     CATEGORY_SWITCH,
     CATEGORY_UNSUPPORTED,
+    DEFAULT_USER_AGENT,
     DISCOVERY_INTERVAL_SECONDS,
     MAX_KELVIN,
     MIN_KELVIN,
-    REGION_COUNTRY_CODES,
-    REGION_ENDPOINTS,
+    PATH_FAMILY_DETAIL,
+    PATH_FAMILY_DEVICES,
+    PATH_FAMILY_LIST,
+    REGION_BASE_URLS,
     REQUEST_TIMEOUT_SECONDS,
-    TUYA_APP_VERSION,
-    TUYA_CLIENT_ID,
-    TUYA_DEVICE_ID,
-    TUYA_SDK_VERSION,
-    TUYA_SECRET_KEY,
-    TUYA_USER_AGENT,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-# Per-action API versions (default "1.0").
-_API_VERSIONS: dict[str, str] = {
-    "tuya.m.device.sub.list": "1.1",
-    "tuya.m.location.room.list": "2.0",
-}
-_DEFAULT_API_VERSION = "1.0"
-
-# Parameters that take part in the signature.
-_KEYS_TO_SIGN = (
-    "a", "v", "lat", "lon", "lang", "deviceId", "imei", "imsi", "appVersion",
-    "ttid", "isH5", "h5Token", "os", "clientId", "postData", "time",
-    "requestId", "n4h5", "sid", "sp", "et",
-)
 
 # DPS codes
 _SWITCH_CODES = ("switch_led", "switch_1", "switch")
@@ -80,7 +58,7 @@ class LedvanceError(Exception):
 
 
 class LedvanceAuthError(LedvanceError):
-    """Invalid credentials."""
+    """Session invalid / expired (HTTP 401/403 or auth error body)."""
 
 
 class LedvanceConnectionError(LedvanceError):
@@ -91,8 +69,13 @@ class LedvanceApiError(LedvanceError):
     """The server answered with an error."""
 
 
-class _SessionInvalid(LedvanceError):
-    """Internal: session id rejected, log in again and retry."""
+def redact(value: str | None) -> str:
+    """Show only the first/last 4 characters of a secret."""
+    if not value:
+        return "<empty>"
+    if len(value) <= 8:
+        return "****"
+    return f"{value[:4]}…{value[-4:]}"
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +116,10 @@ class LedvanceDevice:
             for item in self.schema:
                 if item.get("code") == code and item.get("id") is not None:
                     return code, str(item["id"])
+        # Schema-less devices: the cloud reports values keyed by code.
+        for code in codes:
+            if code in self.dps:
+                return code, code
         return None, None
 
     def _range(self, code: str | None, default: tuple[int, int]) -> tuple[int, int]:
@@ -309,116 +296,106 @@ class LedvanceDevice:
         self.dps.update(self.build_dps(commands))
 
 
+
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
+_ID_KEYS = ("deviceId", "device_id", "devId", "id", "uuid")
+_NAME_KEYS = ("name", "deviceName", "device_name")
+_ONLINE_KEYS = ("online", "isOnline", "is_online", "onlineStatus")
+_STATUS_KEYS = ("status", "dps", "state", "properties", "statusMap", "dpStatus")
+_FAMILY_ID_KEYS = ("familyId", "family_id", "id")
+_LIST_KEYS = ("devices", "list", "items", "records", "rows", "resources", "families", "data")
+
+
+def _first(item: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if item.get(key) is not None:
+            return item[key]
+    return None
+
+
+def _extract_list(data: Any) -> list[dict[str, Any]]:
+    """Find the list of objects in an unknown response layout."""
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        for key in _LIST_KEYS:
+            if isinstance(data.get(key), list):
+                return [x for x in data[key] if isinstance(x, dict)]
+        for value in data.values():
+            if isinstance(value, list) and value and isinstance(value[0], dict):
+                return value
+            if isinstance(value, dict):
+                found = _extract_list(value)
+                if found:
+                    return found
+    return []
+
+
 class LedvanceCloudClient:
-    """Cloud client with automatic session refresh."""
+    """Cloud client authenticated by a ``sessionid`` JWT."""
 
     def __init__(
         self,
         session: aiohttp.ClientSession,
-        email: str,
-        password: str,
+        sessionid: str,
+        appid: str,
         region: str,
     ) -> None:
         self._session = session
-        self._email = email
-        self._password = password
-        self._endpoint = REGION_ENDPOINTS[region]
-        self._country_code = REGION_COUNTRY_CODES[region]
-
-        self.sid: str | None = None
-        self.refresh_token: str = ""
-        self.uid: str | None = None
-
-        self._lock = asyncio.Lock()
-        self._devices: dict[str, LedvanceDevice] = {}
+        self._sessionid = sessionid
+        self._appid = appid
+        self._base = REGION_BASE_URLS[region]
+        self._family_ids: list[str] = []
         self._last_discovery: float = 0.0
+        self._logged_shape = False
 
     # =====================================================================
-    # PROTOCOL LAYER - swap here if endpoints / signing change
+    # PROTOCOL LAYER - swap here if endpoints / headers change
     # =====================================================================
-    @staticmethod
-    def _mobile_hash(data: str) -> str:
-        prehash = hashlib.md5(data.encode("utf-8")).hexdigest()
-        return prehash[8:16] + prehash[0:8] + prehash[24:32] + prehash[16:24]
-
-    @staticmethod
-    def _sign(params: dict[str, str]) -> str:
-        """HMAC-SHA256 over the selected, sorted parameters."""
-        parts: list[str] = []
-        for key in sorted(params):
-            if key not in _KEYS_TO_SIGN or not str(params[key]):
-                continue
-            value = (
-                LedvanceCloudClient._mobile_hash(params[key])
-                if key == "postData"
-                else params[key]
-            )
-            parts.append(f"{key}={value}")
-        return hmac.new(
-            TUYA_SECRET_KEY.encode("utf-8"),
-            "||".join(parts).encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-
-    @staticmethod
-    def _encrypt_password(public_key: str, exponent: str, password: str) -> str:
-        """Textbook RSA (no padding) of md5(password), as the API expects."""
-        message = int.from_bytes(
-            hashlib.md5(password.encode("utf-8")).hexdigest().encode("utf-8"), "big"
-        )
-        cipher = pow(message, int(exponent), int(public_key))
-        raw = cipher.to_bytes((cipher.bit_length() + 7) // 8, "big")
-        return "0" * 64 + raw.hex()
-
-    async def _request(
-        self,
-        action: str,
-        post_data: dict[str, Any] | None = None,
-        *,
-        use_sid: bool = True,
-    ) -> Any:
-        """Signed API call; returns the ``result`` field."""
-        params: dict[str, str] = {
-            "a": action,
-            "appVersion": TUYA_APP_VERSION,
-            "appRnVersion": "5.14",
-            "channel": "oem",
-            "deviceId": TUYA_DEVICE_ID,
-            "platform": "Linux",
-            "requestId": str(uuid.uuid4()),
-            "lang": "en",
-            "clientId": TUYA_CLIENT_ID,
-            "osSystem": "9",
-            "os": "Android",
-            "timeZoneId": "Europe/Berlin",
-            "ttid": f"sdk_tuya@{TUYA_CLIENT_ID}",
-            "et": "0.0.1",
-            "v": _API_VERSIONS.get(action, _DEFAULT_API_VERSION),
-            "sdkVersion": TUYA_SDK_VERSION,
-            "time": str(int(time.time())),
+    def _headers(self) -> dict[str, str]:
+        return {
+            "sessionid": self._sessionid,
+            "appid": self._appid,
+            "content-type": "application/json",
+            "accept": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
         }
-        form: dict[str, str] | None = None
-        if post_data is not None:
-            form = {"postData": json.dumps(post_data, separators=(",", ":"))}
-        if use_sid:
-            if not self.sid:
-                raise _SessionInvalid("not logged in")
-            params["sid"] = self.sid
-        params["sign"] = self._sign({**params, **(form or {})})
 
+    @staticmethod
+    def _unwrap(body: Any) -> Any:
+        """Strip an optional {code, msg, data} envelope; detect auth errors."""
+        if not isinstance(body, dict) or "code" not in body:
+            return body
+        code = body.get("code")
+        msg = str(body.get("msg") or body.get("message") or "")
+        if str(code).lower() in ("0", "200", "success", "ok"):
+            return body.get("data", body)
+        probe = f"{code} {msg}".lower()
+        if str(code) in ("401", "403") or any(
+            w in probe for w in ("unauthor", "session", "token", "expired", "forbidden")
+        ):
+            raise LedvanceAuthError(f"{code}: {msg}")
+        raise LedvanceApiError(f"{code}: {msg}")
+
+    async def _get(self, path: str, params: dict[str, str] | None = None) -> Any:
+        url = f"{self._base}{path}"
+        _LOGGER.debug(
+            "GET %s params=%s sessionid=%s appid=%s",
+            url, params, redact(self._sessionid), redact(self._appid),
+        )
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
-                async with self._session.post(
-                    self._endpoint,
-                    params=params,
-                    data=form,
-                    headers={"User-Agent": TUYA_USER_AGENT},
+                async with self._session.get(
+                    url, params=params, headers=self._headers()
                 ) as resp:
+                    if resp.status in (401, 403):
+                        raise LedvanceAuthError(f"HTTP {resp.status}")
                     if resp.status >= 500:
                         raise LedvanceConnectionError(f"Server error {resp.status}")
+                    if resp.status >= 400:
+                        raise LedvanceApiError(f"HTTP {resp.status}")
                     body = await resp.json(content_type=None)
         except TimeoutError as err:
             raise LedvanceConnectionError("Timeout talking to Ledvance cloud") from err
@@ -426,149 +403,94 @@ class LedvanceCloudClient:
             raise LedvanceConnectionError(str(err)) from err
         except ValueError as err:
             raise LedvanceApiError("Invalid JSON from server") from err
-
-        if body.get("success"):
-            return body.get("result")
-        code = str(body.get("errorCode", ""))
-        msg = str(body.get("errorMsg", ""))
-        _LOGGER.debug("API %s failed: %s %s", action, code, msg)
-        if code == "USER_SESSION_INVALID":
-            raise _SessionInvalid(code)
-        if code in ("USER_PASSWD_WRONG", "USER_NAME_NOT_EXIST", "USER_NOT_EXIST"):
-            raise LedvanceAuthError(f"{code}: {msg}")
-        raise LedvanceApiError(f"{code}: {msg}")
+        return self._unwrap(body)
 
     # =====================================================================
-    # Authentication
+    # Families / devices
     # =====================================================================
-    async def async_login(self) -> None:
-        """Log in with email/password (full login)."""
-        token_info = await self._request(
-            "tuya.m.user.email.token.create",
-            {"countryCode": self._country_code, "email": self._email},
-            use_sid=False,
-        )
-        payload = {
-            "countryCode": str(self._country_code),
-            "email": self._email,
-            "ifencrypt": 1,
-            "options": '{"group": 1}',
-            "passwd": self._encrypt_password(
-                token_info["publicKey"], token_info["exponent"], self._password
-            ),
-            "token": token_info["token"],
-        }
-        info = await self._request(
-            "tuya.m.user.email.password.login", payload, use_sid=False
-        )
-        self.sid = info["sid"]
-        self.refresh_token = info.get("refreshToken", "")
-        self.uid = info.get("uid")
-        _LOGGER.debug("Logged in (sid %s…)", (self.sid or "")[:6])
+    async def async_get_families(self) -> list[str]:
+        """Return the family ids of the account (GET /v3/family/list)."""
+        data = await self._get(PATH_FAMILY_LIST)
+        ids = [
+            str(fid)
+            for item in _extract_list(data)
+            if (fid := _first(item, _FAMILY_ID_KEYS)) is not None
+        ]
+        _LOGGER.debug("Families: %s", ids)
+        return ids
 
-    async def async_refresh_token(self) -> None:
-        """Renew the session silently; fall back to a full login."""
-        if self.refresh_token:
-            try:
-                result = await self._request(
-                    "tuya.m.user.session.update",
-                    {"refreshToken": self.refresh_token},
-                    use_sid=False,
-                )
-                if isinstance(result, dict) and result.get("sid"):
-                    self.sid = result["sid"]
-                    self.refresh_token = result.get("refreshToken", self.refresh_token)
-                    _LOGGER.debug("Session refreshed")
-                    return
-            except LedvanceApiError as err:
-                _LOGGER.debug("Refresh failed (%s), doing full login", err)
-        await self.async_login()
+    async def async_validate(self) -> list[str]:
+        """Validate the session; raises LedvanceAuthError if rejected."""
+        return await self.async_get_families()
 
-    async def _call(self, action: str, post_data: dict[str, Any] | None = None) -> Any:
-        """Authenticated call with one automatic re-login on session expiry."""
-        async with self._lock:
-            if not self.sid:
-                await self.async_login()
-        try:
-            return await self._request(action, post_data)
-        except _SessionInvalid:
-            _LOGGER.debug("Session expired, renewing and retrying once")
-            async with self._lock:
-                await self.async_refresh_token()
-            try:
-                return await self._request(action, post_data)
-            except _SessionInvalid as err:
-                raise LedvanceAuthError(str(err)) from err
+    async def async_get_family_detail(self, family_id: str) -> Any:
+        """GET /v3/family/{id}/detail (not needed for discovery)."""
+        return await self._get(PATH_FAMILY_DETAIL.format(family_id=family_id))
 
-    # =====================================================================
-    # Devices
-    # =====================================================================
     @staticmethod
-    def _category(schema: list[dict[str, Any]]) -> str:
-        codes = {item.get("code", "") for item in schema}
+    def _category(item: dict[str, Any], status: dict[str, Any]) -> str:
+        codes = set(status)
         if codes & set(_BRIGHT_CODES + _TEMP_CODES + _COLOUR_CODES) or "switch_led" in codes:
             return CATEGORY_LIGHT
-        if any(c.startswith("switch") for c in codes):
+        if any(str(c).startswith("switch") for c in codes):
+            return CATEGORY_SWITCH
+        text = " ".join(
+            str(item.get(k, "")) for k in ("category", "productType", "type", "deviceType")
+        ).lower()
+        if any(w in text for w in ("light", "bulb", "lamp", "led")):
+            return CATEGORY_LIGHT
+        if any(w in text for w in ("plug", "socket", "outlet", "switch")):
             return CATEGORY_SWITCH
         return CATEGORY_UNSUPPORTED
 
-    async def _load_device(self, dev_id: str) -> LedvanceDevice:
-        raw = await self._call("tuya.m.device.get", {"devId": dev_id})
-        schema = raw.get("schema", [])
-        if isinstance(schema, str):
-            schema = json.loads(schema)
+    def _parse_device(self, item: dict[str, Any]) -> LedvanceDevice | None:
+        dev_id = _first(item, _ID_KEYS)
+        if dev_id is None:
+            return None
+        raw_status = _first(item, _STATUS_KEYS)
+        status: dict[str, Any] = {}
+        if isinstance(raw_status, dict):
+            status = {str(k): v for k, v in raw_status.items()}
+        elif isinstance(raw_status, list):
+            status = {
+                str(s["code"]): s.get("value")
+                for s in raw_status
+                if isinstance(s, dict) and "code" in s
+            }
+        online = _first(item, _ONLINE_KEYS)
         return LedvanceDevice(
-            device_id=raw["devId"],
-            gateway_id=raw.get("gwId", raw["devId"]),
-            name=raw.get("name") or raw["devId"],
-            category=self._category(schema),
-            online=_truthy(raw.get("isOnline", False)),
-            schema=schema,
-            dps={str(k): v for k, v in (raw.get("dps") or {}).items()},
+            device_id=str(dev_id),
+            gateway_id=str(dev_id),
+            name=str(_first(item, _NAME_KEYS) or dev_id),
+            category=self._category(item, status),
+            online=True if online is None else _truthy(online),
+            schema=[],
+            dps=status,
         )
-
-    async def _discover(self) -> dict[str, LedvanceDevice]:
-        groups = await self._call("tuya.m.location.list") or []
-        devices: dict[str, LedvanceDevice] = {}
-        for group in groups:
-            gid = str(group.get("groupId") or group.get("locationId") or "")
-            if not gid:
-                continue
-            listing = await self._call("tuya.m.my.group.device.list", {"gid": gid})
-            for item in listing or []:
-                dev_id = item.get("devId")
-                if not dev_id or dev_id in devices:
-                    continue
-                try:
-                    devices[dev_id] = await self._load_device(dev_id)
-                except LedvanceApiError as err:
-                    _LOGGER.warning("Skipping device %s: %s", dev_id, err)
-        return devices
 
     async def async_get_devices(self) -> dict[str, LedvanceDevice]:
-        """Return all devices keyed by device_id with fresh state."""
+        """Return all devices of all families keyed by device_id."""
         now = time.time()
-        if not self._devices or now - self._last_discovery >= DISCOVERY_INTERVAL_SECONDS:
-            self._devices = await self._discover()
+        if not self._family_ids or now - self._last_discovery >= DISCOVERY_INTERVAL_SECONDS:
+            self._family_ids = await self.async_get_families()
             self._last_discovery = now
-            _LOGGER.debug("Discovered %d device(s)", len(self._devices))
-            return dict(self._devices)
 
-        results = await asyncio.gather(
-            *(self._refresh_state(dev) for dev in self._devices.values()),
-            return_exceptions=True,
-        )
-        for res in results:
-            if isinstance(res, (LedvanceAuthError, LedvanceConnectionError)):
-                raise res
-            if isinstance(res, Exception):
-                _LOGGER.debug("State refresh failed: %s", res)
-        return dict(self._devices)
-
-    async def _refresh_state(self, device: LedvanceDevice) -> None:
-        result = await self._call("tuya.m.device.dp.get", {"devId": device.device_id})
-        if isinstance(result, dict):
-            device.dps.update({str(k): v for k, v in result.items()})
+        devices: dict[str, LedvanceDevice] = {}
+        for family_id in self._family_ids:
+            data = await self._get(PATH_FAMILY_DEVICES, {"familyId": family_id})
+            items = _extract_list(data)
+            if not self._logged_shape:
+                self._logged_shape = True
+                _LOGGER.debug(
+                    "Device response: top-level type=%s, %d item(s); first item keys=%s",
+                    type(data).__name__,
+                    len(items),
+                    sorted(items[0]) if items else None,
+                )
+            for item in items:
+                if (device := self._parse_device(item)) is not None:
+                    devices[device.device_id] = device
+        return devices
 
     # =====================================================================
     # Commands
@@ -576,18 +498,11 @@ class LedvanceCloudClient:
     async def async_send_command(
         self, device_id: str, commands: dict[str, Any]
     ) -> None:
-        """Send commands to a device.
+        """Control a device - NOT IMPLEMENTED YET.
 
-        Supported keys: ``power`` (bool), ``brightness`` (1-255),
-        ``color_temp_kelvin`` (int), ``rgb_color`` ((r, g, b)).
+        The request the app sends to switch/dim a device has not been
+        captured, so the endpoint and body are unknown. Add it here once known.
         """
-        device = self._devices.get(device_id)
-        if device is None:
-            raise LedvanceApiError(f"Unknown device {device_id}")
-        dps = device.build_dps(commands)
-        if not dps:
-            return
-        await self._call(
-            "tuya.m.device.dp.publish",
-            {"devId": device_id, "gwId": device.gateway_id, "dps": json.dumps(dps)},
+        raise LedvanceApiError(
+            "Controlling devices is not supported yet (control endpoint unknown)"
         )

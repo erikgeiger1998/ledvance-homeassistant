@@ -9,7 +9,6 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
-from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     SelectSelector,
@@ -26,68 +25,85 @@ from .api import (
     LedvanceCloudClient,
     LedvanceConnectionError,
 )
-from .const import CONF_REGION, DEFAULT_REGION, DOMAIN, REGIONS
+from .const import (
+    CONF_APPID,
+    CONF_REGION,
+    CONF_SESSIONID,
+    DEFAULT_APPID,
+    DEFAULT_REGION,
+    DOMAIN,
+    REGIONS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 
-def _region_selector() -> SelectSelector:
-    return SelectSelector(
-        SelectSelectorConfig(options=REGIONS, mode=SelectSelectorMode.DROPDOWN)
-    )
+def _sessionid_selector() -> TextSelector:
+    return TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 
 class LedvanceCloudConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for LEDVANCE SMART+ Cloud."""
 
-    VERSION = 1
+    VERSION = 2
 
-    async def _async_validate(self, data: Mapping[str, Any]) -> str | None:
-        """Try to log in. Returns an error key or None on success."""
+    async def _async_validate(
+        self, data: Mapping[str, Any]
+    ) -> tuple[str | None, str | None]:
+        """Check the session. Returns (error_key, unique_id)."""
         client = LedvanceCloudClient(
             async_get_clientsession(self.hass),
-            data[CONF_EMAIL],
-            data[CONF_PASSWORD],
+            data[CONF_SESSIONID].strip(),
+            data.get(CONF_APPID) or DEFAULT_APPID,
             data[CONF_REGION],
         )
         try:
-            await client.async_login()
+            families = await client.async_validate()
         except LedvanceAuthError:
-            return "invalid_auth"
+            return "invalid_auth", None
         except (LedvanceConnectionError, LedvanceApiError):
-            return "cannot_connect"
+            return "cannot_connect", None
         except Exception:  # noqa: BLE001
-            _LOGGER.exception("Unexpected error during login")
-            return "unknown"
-        return None
+            _LOGGER.exception("Unexpected error while validating the session")
+            return "unknown", None
+        unique = f"{data[CONF_REGION]}_{families[0]}" if families else data[CONF_REGION]
+        return None, unique
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Initial step: email, password, region."""
+        """Initial step: sessionid (+ optional appid, region)."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            email = user_input[CONF_EMAIL].strip().lower()
-            user_input = {**user_input, CONF_EMAIL: email}
-            await self.async_set_unique_id(email)
-            self._abort_if_unique_id_configured()
-            if error := await self._async_validate(user_input):
+            user_input = {
+                **user_input,
+                CONF_SESSIONID: user_input[CONF_SESSIONID].strip(),
+                CONF_APPID: (user_input.get(CONF_APPID) or DEFAULT_APPID).strip(),
+            }
+            error, unique = await self._async_validate(user_input)
+            if error:
                 errors["base"] = error
             else:
-                return self.async_create_entry(title=email, data=user_input)
+                await self.async_set_unique_id(unique)
+                self._abort_if_unique_id_configured()
+                return self.async_create_entry(
+                    title="LEDVANCE SMART+", data=user_input
+                )
 
+        defaults = user_input or {}
         schema = vol.Schema(
             {
+                vol.Required(CONF_SESSIONID): _sessionid_selector(),
+                vol.Optional(
+                    CONF_APPID, default=defaults.get(CONF_APPID, DEFAULT_APPID)
+                ): str,
                 vol.Required(
-                    CONF_EMAIL, default=(user_input or {}).get(CONF_EMAIL, "")
-                ): TextSelector(TextSelectorConfig(type=TextSelectorType.EMAIL)),
-                vol.Required(CONF_PASSWORD): TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                    CONF_REGION, default=defaults.get(CONF_REGION, DEFAULT_REGION)
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=REGIONS, mode=SelectSelectorMode.DROPDOWN
+                    )
                 ),
-                vol.Required(
-                    CONF_REGION,
-                    default=(user_input or {}).get(CONF_REGION, DEFAULT_REGION),
-                ): _region_selector(),
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
@@ -101,12 +117,22 @@ class LedvanceCloudConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Ask for the password again."""
+        """Ask for a fresh sessionid (and optionally appid / region)."""
         entry = self._get_reauth_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
-            data = {**entry.data, CONF_PASSWORD: user_input[CONF_PASSWORD]}
-            if error := await self._async_validate(data):
+            data = {
+                **entry.data,
+                CONF_SESSIONID: user_input[CONF_SESSIONID].strip(),
+                CONF_APPID: (
+                    user_input.get(CONF_APPID)
+                    or entry.data.get(CONF_APPID)
+                    or DEFAULT_APPID
+                ).strip(),
+                CONF_REGION: user_input.get(CONF_REGION, entry.data[CONF_REGION]),
+            }
+            error, _ = await self._async_validate(data)
+            if error:
                 errors["base"] = error
             else:
                 return self.async_update_reload_and_abort(entry, data=data)
@@ -115,11 +141,19 @@ class LedvanceCloudConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="reauth_confirm",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_PASSWORD): TextSelector(
-                        TextSelectorConfig(type=TextSelectorType.PASSWORD)
-                    )
+                    vol.Required(CONF_SESSIONID): _sessionid_selector(),
+                    vol.Optional(
+                        CONF_APPID,
+                        default=entry.data.get(CONF_APPID, DEFAULT_APPID),
+                    ): str,
+                    vol.Required(
+                        CONF_REGION, default=entry.data[CONF_REGION]
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=REGIONS, mode=SelectSelectorMode.DROPDOWN
+                        )
+                    ),
                 }
             ),
-            description_placeholders={CONF_EMAIL: entry.data[CONF_EMAIL]},
             errors=errors,
         )
