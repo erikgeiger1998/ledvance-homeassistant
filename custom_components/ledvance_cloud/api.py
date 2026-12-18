@@ -39,6 +39,7 @@ from .const import (
     PATH_FAMILY_DETAIL,
     PATH_FAMILY_DEVICES,
     PATH_FAMILY_LIST,
+    PATH_GROUPS,
     REGION_BASE_URLS,
     REQUEST_TIMEOUT_SECONDS,
 )
@@ -300,12 +301,32 @@ class LedvanceDevice:
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
-_ID_KEYS = ("deviceId", "device_id", "devId", "id", "uuid")
+_ID_KEYS = ("deviceId", "device_id", "devId", "id", "uuid", "iotId", "did")
 _NAME_KEYS = ("name", "deviceName", "device_name")
 _ONLINE_KEYS = ("online", "isOnline", "is_online", "onlineStatus")
 _STATUS_KEYS = ("status", "dps", "state", "properties", "statusMap", "dpStatus")
 _FAMILY_ID_KEYS = ("familyId", "family_id", "id")
-_LIST_KEYS = ("devices", "list", "items", "records", "rows", "resources", "families", "data")
+_LIST_KEYS = (
+    "devices", "deviceList", "list", "records", "items", "rows", "resources",
+    "families", "familyList", "result", "data",
+)
+
+
+def _shape(data: Any, depth: int = 2) -> Any:
+    """Describe a JSON value without leaking any values (keys/types/lengths)."""
+    if isinstance(data, dict):
+        return {
+            str(k): _shape(v, depth - 1) if depth > 0 else type(v).__name__
+            for k, v in data.items()
+        }
+    if isinstance(data, list):
+        shape: dict[str, Any] = {"list_len": len(data)}
+        if data and isinstance(data[0], dict):
+            shape["item_keys"] = {
+                str(k): type(v).__name__ for k, v in data[0].items()
+            }
+        return shape
+    return type(data).__name__
 
 
 def _first(item: dict[str, Any], keys: tuple[str, ...]) -> Any:
@@ -349,7 +370,10 @@ class LedvanceCloudClient:
         self._base = REGION_BASE_URLS[region]
         self._family_ids: list[str] = []
         self._last_discovery: float = 0.0
-        self._logged_shape = False
+        self._diag_seen: set[tuple[str, str]] = set()
+        self._diag_families: set[str] = set()
+        self._warned_devices: set[str] = set()
+        self._last_counts: tuple[int, int] | None = None
 
     # =====================================================================
     # PROTOCOL LAYER - swap here if endpoints / headers change
@@ -371,7 +395,10 @@ class LedvanceCloudClient:
         code = body.get("code")
         msg = str(body.get("msg") or body.get("message") or "")
         if str(code).lower() in ("0", "200", "success", "ok"):
-            return body.get("data", body)
+            for key in ("data", "result"):
+                if key in body:
+                    return body[key]
+            return body
         probe = f"{code} {msg}".lower()
         if str(code) in ("401", "403") or any(
             w in probe for w in ("unauthor", "session", "token", "expired", "forbidden")
@@ -390,12 +417,14 @@ class LedvanceCloudClient:
                 async with self._session.get(
                     url, params=params, headers=self._headers()
                 ) as resp:
-                    if resp.status in (401, 403):
-                        raise LedvanceAuthError(f"HTTP {resp.status}")
-                    if resp.status >= 500:
-                        raise LedvanceConnectionError(f"Server error {resp.status}")
-                    if resp.status >= 400:
-                        raise LedvanceApiError(f"HTTP {resp.status}")
+                    status = resp.status
+                    if status in (401, 403):
+                        raise LedvanceAuthError(f"HTTP {status}")
+                    if status >= 500:
+                        raise LedvanceConnectionError(f"Server error {status}")
+                    if status >= 400:
+                        self._diag(path, params, status, None)
+                        raise LedvanceApiError(f"HTTP {status}")
                     body = await resp.json(content_type=None)
         except TimeoutError as err:
             raise LedvanceConnectionError("Timeout talking to Ledvance cloud") from err
@@ -403,7 +432,28 @@ class LedvanceCloudClient:
             raise LedvanceConnectionError(str(err)) from err
         except ValueError as err:
             raise LedvanceApiError("Invalid JSON from server") from err
+        self._diag(path, params, status, body)
         return self._unwrap(body)
+
+    def _diag(
+        self,
+        path: str,
+        params: dict[str, str] | None,
+        status: int,
+        body: Any,
+    ) -> None:
+        """Log (once per endpoint) status and response shape - never values."""
+        key = (path, json.dumps(params, sort_keys=True) if params else "")
+        if key in self._diag_seen:
+            return
+        self._diag_seen.add(key)
+        _LOGGER.warning(
+            "Ledvance diagnostic: GET %s params=%s -> HTTP %s, response shape=%s",
+            path,
+            sorted(params) if params else None,
+            status,
+            _shape(body) if body is not None else "<no body>",
+        )
 
     # =====================================================================
     # Families / devices
@@ -416,7 +466,7 @@ class LedvanceCloudClient:
             for item in _extract_list(data)
             if (fid := _first(item, _FAMILY_ID_KEYS)) is not None
         ]
-        _LOGGER.debug("Families: %s", ids)
+        _LOGGER.debug("Families: %s", [redact(i) for i in ids])
         return ids
 
     async def async_validate(self) -> list[str]:
@@ -446,6 +496,10 @@ class LedvanceCloudClient:
     def _parse_device(self, item: dict[str, Any]) -> LedvanceDevice | None:
         dev_id = _first(item, _ID_KEYS)
         if dev_id is None:
+            _LOGGER.warning(
+                "Ledvance: skipping item without a device id; keys=%s",
+                {str(k): type(v).__name__ for k, v in item.items()},
+            )
             return None
         raw_status = _first(item, _STATUS_KEYS)
         status: dict[str, Any] = {}
@@ -477,20 +531,49 @@ class LedvanceCloudClient:
 
         devices: dict[str, LedvanceDevice] = {}
         for family_id in self._family_ids:
+            await self._async_diagnose_family(family_id)
             data = await self._get(PATH_FAMILY_DEVICES, {"familyId": family_id})
-            items = _extract_list(data)
-            if not self._logged_shape:
-                self._logged_shape = True
-                _LOGGER.debug(
-                    "Device response: top-level type=%s, %d item(s); first item keys=%s",
-                    type(data).__name__,
-                    len(items),
-                    sorted(items[0]) if items else None,
-                )
-            for item in items:
-                if (device := self._parse_device(item)) is not None:
-                    devices[device.device_id] = device
+            for item in _extract_list(data):
+                device = self._parse_device(item)
+                if device is None:
+                    continue
+                if device.category == CATEGORY_UNSUPPORTED:
+                    masked = redact(device.device_id)
+                    if masked not in self._warned_devices:
+                        self._warned_devices.add(masked)
+                        _LOGGER.warning(
+                            "Ledvance: device %s has no recognised type/category and "
+                            "will have no entity; keys=%s",
+                            masked,
+                            {str(k): type(v).__name__ for k, v in item.items()},
+                        )
+                devices[device.device_id] = device
+
+        counts = (len(self._family_ids), len(devices))
+        if counts != self._last_counts:
+            self._last_counts = counts
+            _LOGGER.warning(
+                "Ledvance: parsed %d family(ies) and %d device(s) (%d with entities)",
+                counts[0],
+                counts[1],
+                sum(d.category != CATEGORY_UNSUPPORTED for d in devices.values()),
+            )
         return devices
+
+    async def _async_diagnose_family(self, family_id: str) -> None:
+        """Once per family, probe the detail and groups endpoints (shapes only)."""
+        if family_id in self._diag_families:
+            return
+        self._diag_families.add(family_id)
+        for path in (
+            PATH_FAMILY_DETAIL.format(family_id=family_id),
+            PATH_GROUPS,
+        ):
+            params = {"familyId": family_id} if path == PATH_GROUPS else None
+            try:
+                await self._get(path, params)
+            except LedvanceError as err:
+                _LOGGER.warning("Ledvance diagnostic: GET %s failed: %s", path, err)
 
     # =====================================================================
     # Commands

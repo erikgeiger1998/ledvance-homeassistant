@@ -37,6 +37,7 @@ DEFAULT_USER_AGENT = (
 PATH_FAMILY_LIST = "/v3/family/list"
 PATH_FAMILY_DETAIL = "/v3/family/{family_id}/detail"
 PATH_FAMILY_DEVICES = "/v3/devices/resources/family"
+PATH_GROUPS = "/api/groups"
 
 DEFAULT_SCAN_INTERVAL = timedelta(seconds=30)
 
