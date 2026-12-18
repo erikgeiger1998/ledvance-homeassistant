@@ -378,9 +378,14 @@ class LedvanceCloudClient:
         action: str,
         post_data: dict[str, Any] | None = None,
         *,
+        extra: dict[str, str] | None = None,
         use_sid: bool = True,
     ) -> Any:
-        """Signed API call; returns the ``result`` field."""
+        """Signed API call; returns the ``result`` field.
+
+        ``extra`` are additional *query* parameters (e.g. ``gid``); ``post_data``
+        goes into the form field ``postData``.
+        """
         params: dict[str, str] = {
             "a": action,
             "appVersion": TUYA_APP_VERSION,
@@ -399,6 +404,7 @@ class LedvanceCloudClient:
             "v": _API_VERSIONS.get(action, _DEFAULT_API_VERSION),
             "sdkVersion": TUYA_SDK_VERSION,
             "time": str(int(time.time())),
+            **(extra or {}),
         }
         form: dict[str, str] | None = None
         if post_data is not None:
@@ -484,19 +490,25 @@ class LedvanceCloudClient:
                 _LOGGER.debug("Refresh failed (%s), doing full login", err)
         await self.async_login()
 
-    async def _call(self, action: str, post_data: dict[str, Any] | None = None) -> Any:
+    async def _call(
+        self,
+        action: str,
+        post_data: dict[str, Any] | None = None,
+        *,
+        extra: dict[str, str] | None = None,
+    ) -> Any:
         """Authenticated call with one automatic re-login on session expiry."""
         async with self._lock:
             if not self.sid:
                 await self.async_login()
         try:
-            return await self._request(action, post_data)
+            return await self._request(action, post_data, extra=extra)
         except _SessionInvalid:
             _LOGGER.debug("Session expired, renewing and retrying once")
             async with self._lock:
                 await self.async_refresh_token()
             try:
-                return await self._request(action, post_data)
+                return await self._request(action, post_data, extra=extra)
             except _SessionInvalid as err:
                 raise LedvanceAuthError(str(err)) from err
 
@@ -534,7 +546,10 @@ class LedvanceCloudClient:
             gid = str(group.get("groupId") or group.get("locationId") or "")
             if not gid:
                 continue
-            listing = await self._call("tuya.m.my.group.device.list", {"gid": gid})
+            # gid is a *query* parameter for this action, not part of postData.
+            listing = await self._call(
+                "tuya.m.my.group.device.list", extra={"gid": gid}
+            )
             for item in listing or []:
                 dev_id = item.get("devId")
                 if not dev_id or dev_id in devices:
