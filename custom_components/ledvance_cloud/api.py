@@ -1,25 +1,21 @@
-"""Async cloud client for LEDVANCE SMART+ (Tuya OEM platform).
+"""Async cloud client for LEDVANCE SMART+ (Tuya mobile API).
 
-PROTOCOL ASSUMPTIONS (no live capture was available; based on the open-source
-`tuyaha` client and the legacy Home Assistant Tuya integration):
+The login/signing scheme is the one used by the LEDVANCE SMART+ app and
+implemented by the MIT-licensed project
+https://github.com/buggedcom/hass-ledvance (see NOTICE). Summary:
 
-* Login:    POST  {base}/homeassistant/auth.do   (form: userName, password,
-            countryCode, bizType, from="tuya")
-            -> {"access_token", "refresh_token", "expires_in", ...}
-            or {"responseStatus": "error", "errorMsg": "..."}
-* Refresh:  GET   {base}/homeassistant/access.do?grant_type=refresh_token
-            &refresh_token=...
-* Skill:    POST  {base}/homeassistant/skill  (JSON)
-            {"header": {"name", "namespace", "payloadVersion": 1},
-             "payload": {"accessToken", ...}}
-            - discovery/Discovery            -> payload.devices[]
-            - query/QueryDevice (devId)      -> payload.data
-            - control/<action> (devId,value) -> header.code == "SUCCESS"
-  Actions: turnOnOff (1/0), brightnessSet (10-100 %), colorTemperatureSet
-  (1000-10000), colorSet ({"hue","saturation","brightness"}).
+* Every call is POST {endpoint}?a=<action>&v=<ver>&... with a HMAC-SHA256
+  signature ("sign") over selected parameters, optional form field postData.
+* Login: tuya.m.user.email.token.create -> RSA public key + token, then
+  tuya.m.user.email.password.login with the password encrypted as
+  textbook-RSA(md5(password)).
+* Session: "sid" from login; renewed silently with the refreshToken via
+  tuya.m.user.session.update.
+* Devices: tuya.m.location.list -> tuya.m.my.group.device.list ->
+  tuya.m.device.get (schema + DPS); state polling with tuya.m.device.dp.get;
+  control with tuya.m.device.dp.publish.
 
-Everything endpoint/protocol specific lives in the "PROTOCOL LAYER" section so
-it can be swapped in one place (e.g. for a signed mobile API).
+Everything endpoint/protocol specific lives in the "PROTOCOL LAYER" section.
 """
 
 from __future__ import annotations
@@ -27,28 +23,56 @@ from __future__ import annotations
 import asyncio
 import colorsys
 from dataclasses import dataclass, field
+import hashlib
+import hmac
+import json
 import logging
 import time
 from typing import Any
+import uuid
 
 import aiohttp
 
 from .const import (
-    BIZ_TYPES,
+    CATEGORY_LIGHT,
+    CATEGORY_SWITCH,
+    CATEGORY_UNSUPPORTED,
     DISCOVERY_INTERVAL_SECONDS,
     MAX_KELVIN,
     MIN_KELVIN,
     REGION_COUNTRY_CODES,
     REGION_ENDPOINTS,
     REQUEST_TIMEOUT_SECONDS,
-    TUYA_CT_MAX,
-    TUYA_CT_MIN,
+    TUYA_APP_VERSION,
+    TUYA_CLIENT_ID,
+    TUYA_DEVICE_ID,
+    TUYA_SDK_VERSION,
+    TUYA_SECRET_KEY,
+    TUYA_USER_AGENT,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-# Refresh the token this many seconds before it really expires.
-_EXPIRY_MARGIN = 60
+# Per-action API versions (default "1.0").
+_API_VERSIONS: dict[str, str] = {
+    "tuya.m.device.sub.list": "1.1",
+    "tuya.m.location.room.list": "2.0",
+}
+_DEFAULT_API_VERSION = "1.0"
+
+# Parameters that take part in the signature.
+_KEYS_TO_SIGN = (
+    "a", "v", "lat", "lon", "lang", "deviceId", "imei", "imsi", "appVersion",
+    "ttid", "isH5", "h5Token", "os", "clientId", "postData", "time",
+    "requestId", "n4h5", "sid", "sp", "et",
+)
+
+# DPS codes
+_SWITCH_CODES = ("switch_led", "switch_1", "switch")
+_BRIGHT_CODES = ("bright_value", "bright_value_v2")
+_TEMP_CODES = ("temp_value", "temp_value_v2")
+_COLOUR_CODES = ("colour_data", "colour_data_v2")
+_MODE_CODE = "work_mode"
 
 
 class LedvanceError(Exception):
@@ -56,7 +80,7 @@ class LedvanceError(Exception):
 
 
 class LedvanceAuthError(LedvanceError):
-    """Invalid credentials or refresh token no longer valid."""
+    """Invalid credentials."""
 
 
 class LedvanceConnectionError(LedvanceError):
@@ -67,12 +91,12 @@ class LedvanceApiError(LedvanceError):
     """The server answered with an error."""
 
 
-class _TokenExpired(LedvanceError):
-    """Internal: access token rejected, refresh and retry."""
+class _SessionInvalid(LedvanceError):
+    """Internal: session id rejected, log in again and retry."""
 
 
 # ---------------------------------------------------------------------------
-# Value helpers
+# Device model
 # ---------------------------------------------------------------------------
 def _truthy(value: Any) -> bool:
     if isinstance(value, bool):
@@ -80,126 +104,216 @@ def _truthy(value: Any) -> bool:
     return str(value).strip().lower() in ("true", "1", "on", "yes")
 
 
-def _to_float(value: Any, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+def _prop(item: dict[str, Any]) -> dict[str, Any]:
+    prop = item.get("property")
+    if isinstance(prop, str):
+        try:
+            prop = json.loads(prop)
+        except ValueError:
+            prop = {}
+    return prop if isinstance(prop, dict) else {}
 
 
-def kelvin_to_tuya(kelvin: int) -> int:
-    """Map Kelvin (MIN_KELVIN..MAX_KELVIN) to the cloud's 1000..10000 scale."""
-    kelvin = max(MIN_KELVIN, min(MAX_KELVIN, int(kelvin)))
-    ratio = (kelvin - MIN_KELVIN) / (MAX_KELVIN - MIN_KELVIN)
-    return round(TUYA_CT_MIN + ratio * (TUYA_CT_MAX - TUYA_CT_MIN))
-
-
-def tuya_to_kelvin(value: float) -> int:
-    """Map the cloud's 1000..10000 scale to Kelvin."""
-    value = max(TUYA_CT_MIN, min(TUYA_CT_MAX, value))
-    ratio = (value - TUYA_CT_MIN) / (TUYA_CT_MAX - TUYA_CT_MIN)
-    return round(MIN_KELVIN + ratio * (MAX_KELVIN - MIN_KELVIN))
-
-
-# ---------------------------------------------------------------------------
-# Device model
-# ---------------------------------------------------------------------------
 @dataclass
 class LedvanceDevice:
-    """A cloud device and its latest reported state (raw DPS-like map)."""
+    """A cloud device: schema (code -> DPS id) and current DPS values."""
 
     device_id: str
+    gateway_id: str
     name: str
     category: str
     online: bool
-    status: dict[str, Any] = field(default_factory=dict)
+    schema: list[dict[str, Any]] = field(default_factory=list)
+    dps: dict[str, Any] = field(default_factory=dict)  # DPS id (str) -> value
 
-    # --- capabilities (derived from the keys the cloud reports) ---
+    # --- schema helpers ---
+    def _id(self, *codes: str) -> tuple[str | None, str | None]:
+        """Return (code, dps_id) of the first code present in the schema."""
+        for code in codes:
+            for item in self.schema:
+                if item.get("code") == code and item.get("id") is not None:
+                    return code, str(item["id"])
+        return None, None
+
+    def _range(self, code: str | None, default: tuple[int, int]) -> tuple[int, int]:
+        for item in self.schema:
+            if item.get("code") == code:
+                prop = _prop(item)
+                if "min" in prop and "max" in prop:
+                    return int(prop["min"]), int(prop["max"])
+        return default
+
     @property
-    def supports_brightness(self) -> bool:
-        return "brightness" in self.status or self.supports_color
+    def _switch_id(self) -> str | None:
+        return self._id(*_SWITCH_CODES)[1]
+
+    @property
+    def _bright(self) -> tuple[str | None, tuple[int, int]]:
+        code, dp = self._id(*_BRIGHT_CODES)
+        return dp, self._range(code, (10, 1000))
+
+    @property
+    def _temp(self) -> tuple[str | None, tuple[int, int]]:
+        code, dp = self._id(*_TEMP_CODES)
+        return dp, self._range(code, (0, 1000))
+
+    @property
+    def _colour(self) -> tuple[str | None, str | None]:
+        return self._id(*_COLOUR_CODES)
+
+    @property
+    def _mode_id(self) -> str | None:
+        return self._id(_MODE_CODE)[1]
+
+    # --- capabilities ---
+    @property
+    def supports_color(self) -> bool:
+        return self._colour[1] is not None
 
     @property
     def supports_color_temp(self) -> bool:
-        return "color_temp" in self.status
+        return self._temp[0] is not None
 
     @property
-    def supports_color(self) -> bool:
-        return isinstance(self.status.get("color"), dict)
+    def supports_brightness(self) -> bool:
+        return self._bright[0] is not None or self.supports_color
 
     # --- state ---
     @property
     def is_on(self) -> bool:
-        return _truthy(self.status.get("state", False))
+        sw = self._switch_id
+        return _truthy(self.dps.get(sw)) if sw else False
 
     @property
     def in_color_mode(self) -> bool:
-        return self.supports_color and self.status.get("color_mode") == "colour"
+        mode = self._mode_id
+        return (
+            self.supports_color
+            and mode is not None
+            and self.dps.get(mode) == "colour"
+        )
+
+    def _hsv(self) -> tuple[float, float, float] | None:
+        """Current colour as (hue 0-360, sat 0-1, val 0-1)."""
+        _, dp = self._colour
+        raw = self.dps.get(dp) if dp else None
+        if not raw:
+            return None
+        try:
+            if isinstance(raw, dict) or str(raw).lstrip().startswith("{"):
+                obj = raw if isinstance(raw, dict) else json.loads(str(raw))
+                return (
+                    float(obj["h"]) % 360,
+                    float(obj["s"]) / 1000,
+                    float(obj["v"]) / 1000,
+                )
+            text = str(raw).strip()
+            if len(text) == 12:  # HHHHSSSSVVVV, s/v 0-1000
+                return (
+                    int(text[0:4], 16) % 360,
+                    int(text[4:8], 16) / 1000,
+                    int(text[8:12], 16) / 1000,
+                )
+            if len(text) == 14:  # RRGGBBHHHHSSVV, s/v 0-255
+                return (
+                    int(text[6:10], 16) % 360,
+                    int(text[10:12], 16) / 255,
+                    int(text[12:14], 16) / 255,
+                )
+        except (ValueError, KeyError, TypeError):
+            return None
+        return None
 
     @property
     def brightness(self) -> int | None:
-        """Brightness 0..255 (assumed reported on a 0..255 scale)."""
-        if self.in_color_mode:
-            value = self.status["color"].get("brightness")
-            if value is not None:
-                v = _to_float(value)
-                # Colour brightness is commonly 0..100; normalise defensively.
-                return max(0, min(255, round(v * 255 / 100 if v <= 100 else v)))
-        raw = self.status.get("brightness")
+        """Brightness 1..255."""
+        if self.in_color_mode and (hsv := self._hsv()):
+            return max(1, min(255, round(hsv[2] * 255)))
+        dp, (lo, hi) = self._bright
+        raw = self.dps.get(dp) if dp else None
         if raw is None:
             return None
-        return max(0, min(255, round(_to_float(raw))))
+        ratio = (max(lo, min(hi, int(raw))) - lo) / max(hi - lo, 1)
+        return round(ratio * 254 + 1)
 
     @property
     def color_temp_kelvin(self) -> int | None:
-        raw = self.status.get("color_temp")
+        dp, (lo, hi) = self._temp
+        raw = self.dps.get(dp) if dp else None
         if raw is None:
             return None
-        return tuya_to_kelvin(_to_float(raw))
+        ratio = (max(lo, min(hi, int(raw))) - lo) / max(hi - lo, 1)
+        return round(MIN_KELVIN + ratio * (MAX_KELVIN - MIN_KELVIN))
 
     @property
     def rgb_color(self) -> tuple[int, int, int] | None:
-        color = self.status.get("color")
-        if not isinstance(color, dict):
+        hsv = self._hsv()
+        if hsv is None:
             return None
-        hue = _to_float(color.get("hue"))
-        sat = _to_float(color.get("saturation"))
-        if sat > 100:  # some firmwares report 0..255
-            sat = sat * 100 / 255
-        r, g, b = colorsys.hsv_to_rgb((hue % 360) / 360, min(sat, 100) / 100, 1.0)
+        r, g, b = colorsys.hsv_to_rgb(hsv[0] / 360, hsv[1], 1.0)
         return round(r * 255), round(g * 255), round(b * 255)
+
+    # --- commands ---
+    def build_dps(self, commands: dict[str, Any]) -> dict[str, Any]:
+        """Translate high-level commands into a DPS publish dict."""
+        out: dict[str, Any] = {}
+        sw = self._switch_id
+        if "power" in commands and sw:
+            out[sw] = bool(commands["power"])
+        mode = self._mode_id
+        bright_dp, (b_lo, b_hi) = self._bright
+        temp_dp, (t_lo, t_hi) = self._temp
+        colour_code, colour_dp = self._colour
+
+        if "rgb_color" in commands and colour_dp:
+            r, g, b = commands["rgb_color"]
+            h, s, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+            bright = int(commands.get("brightness", self.brightness or 255))
+            v = max(10, round(bright / 255 * 1000))
+            out[colour_dp] = self._encode_colour(
+                colour_code, round(h * 360) % 360, round(s * 1000), v
+            )
+            if mode:
+                out[mode] = "colour"
+        elif "color_temp_kelvin" in commands and temp_dp:
+            kelvin = max(MIN_KELVIN, min(MAX_KELVIN, int(commands["color_temp_kelvin"])))
+            ratio = (kelvin - MIN_KELVIN) / (MAX_KELVIN - MIN_KELVIN)
+            out[temp_dp] = round(t_lo + ratio * (t_hi - t_lo))
+            if mode:
+                out[mode] = "white"
+            if "brightness" in commands and bright_dp:
+                out[bright_dp] = self._ha_to_bright(commands["brightness"], b_lo, b_hi)
+        elif "brightness" in commands:
+            if self.in_color_mode and colour_dp and (hsv := self._hsv()):
+                v = max(10, round(int(commands["brightness"]) / 255 * 1000))
+                out[colour_dp] = self._encode_colour(
+                    colour_code, round(hsv[0]), round(hsv[1] * 1000), v
+                )
+            elif bright_dp:
+                out[bright_dp] = self._ha_to_bright(commands["brightness"], b_lo, b_hi)
+        return out
+
+    @staticmethod
+    def _ha_to_bright(value: int, lo: int, hi: int) -> int:
+        value = max(1, min(255, int(value)))
+        return round((value - 1) / 254 * (hi - lo) + lo)
+
+    @staticmethod
+    def _encode_colour(code: str | None, h: int, s: int, v: int) -> str:
+        if code == "colour_data_v2":
+            return json.dumps({"h": h, "s": s, "v": v}, separators=(",", ":"))
+        return f"{h:04X}{s:04X}{v:04X}"
 
     def apply_commands(self, commands: dict[str, Any]) -> None:
         """Optimistically merge commands into the local state."""
-        if "power" in commands:
-            self.status["state"] = bool(commands["power"])
-        if "brightness" in commands:
-            self.status["brightness"] = int(commands["brightness"])
-        if "color_temp_kelvin" in commands:
-            self.status["color_temp"] = kelvin_to_tuya(commands["color_temp_kelvin"])
-            self.status["color_mode"] = "white"
-        if "rgb_color" in commands:
-            hue, sat, _ = _rgb_to_hsv_cloud(commands["rgb_color"])
-            bright = commands.get("brightness", self.brightness or 255)
-            self.status["color"] = {
-                "hue": hue,
-                "saturation": sat,
-                "brightness": round(int(bright) * 100 / 255),
-            }
-            self.status["color_mode"] = "colour"
-
-
-def _rgb_to_hsv_cloud(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
-    """RGB (0-255) -> (hue 0-360, saturation 0-100, value 0-100)."""
-    h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255)
-    return round(h * 360) % 360, round(s * 100), round(v * 100)
+        self.dps.update(self.build_dps(commands))
 
 
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
 class LedvanceCloudClient:
-    """Cloud client with automatic token refresh."""
+    """Cloud client with automatic session refresh."""
 
     def __init__(
         self,
@@ -211,14 +325,12 @@ class LedvanceCloudClient:
         self._session = session
         self._email = email
         self._password = password
-        self._base = REGION_ENDPOINTS[region]
+        self._endpoint = REGION_ENDPOINTS[region]
         self._country_code = REGION_COUNTRY_CODES[region]
-        self._biz_type: str | None = None
 
-        self.access_token: str | None = None
-        self.refresh_token: str | None = None
+        self.sid: str | None = None
+        self.refresh_token: str = ""
         self.uid: str | None = None
-        self.expires_at: float = 0.0
 
         self._lock = asyncio.Lock()
         self._devices: dict[str, LedvanceDevice] = {}
@@ -227,27 +339,87 @@ class LedvanceCloudClient:
     # =====================================================================
     # PROTOCOL LAYER - swap here if endpoints / signing change
     # =====================================================================
-    def _auth_url(self) -> str:
-        return f"{self._base}/homeassistant/auth.do"
+    @staticmethod
+    def _mobile_hash(data: str) -> str:
+        prehash = hashlib.md5(data.encode("utf-8")).hexdigest()
+        return prehash[8:16] + prehash[0:8] + prehash[24:32] + prehash[16:24]
 
-    def _refresh_url(self) -> str:
-        return f"{self._base}/homeassistant/access.do"
+    @staticmethod
+    def _sign(params: dict[str, str]) -> str:
+        """HMAC-SHA256 over the selected, sorted parameters."""
+        parts: list[str] = []
+        for key in sorted(params):
+            if key not in _KEYS_TO_SIGN or not str(params[key]):
+                continue
+            value = (
+                LedvanceCloudClient._mobile_hash(params[key])
+                if key == "postData"
+                else params[key]
+            )
+            parts.append(f"{key}={value}")
+        return hmac.new(
+            TUYA_SECRET_KEY.encode("utf-8"),
+            "||".join(parts).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
 
-    def _skill_url(self) -> str:
-        return f"{self._base}/homeassistant/skill"
+    @staticmethod
+    def _encrypt_password(public_key: str, exponent: str, password: str) -> str:
+        """Textbook RSA (no padding) of md5(password), as the API expects."""
+        message = int.from_bytes(
+            hashlib.md5(password.encode("utf-8")).hexdigest().encode("utf-8"), "big"
+        )
+        cipher = pow(message, int(exponent), int(public_key))
+        raw = cipher.to_bytes((cipher.bit_length() + 7) // 8, "big")
+        return "0" * 64 + raw.hex()
 
-    def _sign(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Request signing hook. The skill gateway needs none (token only)."""
-        return request
+    async def _request(
+        self,
+        action: str,
+        post_data: dict[str, Any] | None = None,
+        *,
+        use_sid: bool = True,
+    ) -> Any:
+        """Signed API call; returns the ``result`` field."""
+        params: dict[str, str] = {
+            "a": action,
+            "appVersion": TUYA_APP_VERSION,
+            "appRnVersion": "5.14",
+            "channel": "oem",
+            "deviceId": TUYA_DEVICE_ID,
+            "platform": "Linux",
+            "requestId": str(uuid.uuid4()),
+            "lang": "en",
+            "clientId": TUYA_CLIENT_ID,
+            "osSystem": "9",
+            "os": "Android",
+            "timeZoneId": "Europe/Berlin",
+            "ttid": f"sdk_tuya@{TUYA_CLIENT_ID}",
+            "et": "0.0.1",
+            "v": _API_VERSIONS.get(action, _DEFAULT_API_VERSION),
+            "sdkVersion": TUYA_SDK_VERSION,
+            "time": str(int(time.time())),
+        }
+        form: dict[str, str] | None = None
+        if post_data is not None:
+            form = {"postData": json.dumps(post_data, separators=(",", ":"))}
+        if use_sid:
+            if not self.sid:
+                raise _SessionInvalid("not logged in")
+            params["sid"] = self.sid
+        params["sign"] = self._sign({**params, **(form or {})})
 
-    async def _http(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
-        """Perform an HTTP call and return decoded JSON."""
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
-                async with self._session.request(method, url, **kwargs) as resp:
+                async with self._session.post(
+                    self._endpoint,
+                    params=params,
+                    data=form,
+                    headers={"User-Agent": TUYA_USER_AGENT},
+                ) as resp:
                     if resp.status >= 500:
                         raise LedvanceConnectionError(f"Server error {resp.status}")
-                    return await resp.json(content_type=None)
+                    body = await resp.json(content_type=None)
         except TimeoutError as err:
             raise LedvanceConnectionError("Timeout talking to Ledvance cloud") from err
         except aiohttp.ClientError as err:
@@ -255,172 +427,152 @@ class LedvanceCloudClient:
         except ValueError as err:
             raise LedvanceApiError("Invalid JSON from server") from err
 
-    def _store_tokens(self, data: dict[str, Any]) -> None:
-        self.access_token = data["access_token"]
-        self.refresh_token = data.get("refresh_token", self.refresh_token)
-        self.uid = data.get("uid", self.uid)
-        self.expires_at = time.time() + int(data.get("expires_in", 3600))
-
-    async def _skill_call(
-        self, namespace: str, name: str, payload: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Call the skill endpoint with the current access token."""
-        body = self._sign(
-            {
-                "header": {"name": name, "namespace": namespace, "payloadVersion": 1},
-                "payload": {"accessToken": self.access_token, **payload},
-            }
-        )
-        data = await self._http("POST", self._skill_url(), json=body)
-        header = data.get("header", {})
-        code = str(header.get("code", ""))
-        if code == "SUCCESS":
-            return data.get("payload", {})
-        msg = str(header.get("msg", ""))
-        probe = f"{code} {msg}".lower()
-        if "token" in probe or "expired" in probe or "auth" in probe:
-            raise _TokenExpired(f"{code}: {msg}")
+        if body.get("success"):
+            return body.get("result")
+        code = str(body.get("errorCode", ""))
+        msg = str(body.get("errorMsg", ""))
+        _LOGGER.debug("API %s failed: %s %s", action, code, msg)
+        if code == "USER_SESSION_INVALID":
+            raise _SessionInvalid(code)
+        if code in ("USER_PASSWD_WRONG", "USER_NAME_NOT_EXIST", "USER_NOT_EXIST"):
+            raise LedvanceAuthError(f"{code}: {msg}")
         raise LedvanceApiError(f"{code}: {msg}")
 
     # =====================================================================
     # Authentication
     # =====================================================================
     async def async_login(self) -> None:
-        """Log in with email/password and store the tokens."""
-        biz_types = (self._biz_type,) if self._biz_type else BIZ_TYPES
-        last_error = "Login rejected"
-        for biz in biz_types:
-            data = await self._http(
-                "POST",
-                self._auth_url(),
-                data={
-                    "userName": self._email,
-                    "password": self._password,
-                    "countryCode": self._country_code,
-                    "bizType": biz,
-                    "from": "tuya",
-                },
-            )
-            if data.get("access_token"):
-                self._biz_type = biz
-                self._store_tokens(data)
-                _LOGGER.debug("Logged in (bizType=%s), token valid %ss",
-                              biz, data.get("expires_in"))
-                return
-            _LOGGER.debug(
-                "Auth response (bizType=%s, countryCode=%s): %s",
-                biz, self._country_code,
-                {k: v for k, v in data.items() if "token" not in k},
-            )
-            last_error = str(data.get("errorMsg") or data.get("msg") or last_error)
-            _LOGGER.debug("Login with bizType=%s failed: %s", biz, last_error)
-        raise LedvanceAuthError(last_error)
+        """Log in with email/password (full login)."""
+        token_info = await self._request(
+            "tuya.m.user.email.token.create",
+            {"countryCode": self._country_code, "email": self._email},
+            use_sid=False,
+        )
+        payload = {
+            "countryCode": str(self._country_code),
+            "email": self._email,
+            "ifencrypt": 1,
+            "options": '{"group": 1}',
+            "passwd": self._encrypt_password(
+                token_info["publicKey"], token_info["exponent"], self._password
+            ),
+            "token": token_info["token"],
+        }
+        info = await self._request(
+            "tuya.m.user.email.password.login", payload, use_sid=False
+        )
+        self.sid = info["sid"]
+        self.refresh_token = info.get("refreshToken", "")
+        self.uid = info.get("uid")
+        _LOGGER.debug("Logged in (sid %s…)", (self.sid or "")[:6])
 
     async def async_refresh_token(self) -> None:
-        """Refresh the access token; fall back to a fresh login."""
+        """Renew the session silently; fall back to a full login."""
         if self.refresh_token:
-            data = await self._http(
-                "GET",
-                self._refresh_url(),
-                params={
-                    "grant_type": "refresh_token",
-                    "refresh_token": self.refresh_token,
-                },
-            )
-            if data.get("access_token"):
-                self._store_tokens(data)
-                _LOGGER.debug("Token refreshed")
-                return
-            _LOGGER.debug("Refresh rejected (%s), logging in again", data)
+            try:
+                result = await self._request(
+                    "tuya.m.user.session.update",
+                    {"refreshToken": self.refresh_token},
+                    use_sid=False,
+                )
+                if isinstance(result, dict) and result.get("sid"):
+                    self.sid = result["sid"]
+                    self.refresh_token = result.get("refreshToken", self.refresh_token)
+                    _LOGGER.debug("Session refreshed")
+                    return
+            except LedvanceApiError as err:
+                _LOGGER.debug("Refresh failed (%s), doing full login", err)
         await self.async_login()
 
-    async def _ensure_token(self) -> None:
-        if not self.access_token:
-            await self.async_login()
-        elif time.time() >= self.expires_at - _EXPIRY_MARGIN:
-            await self.async_refresh_token()
-
-    async def _authed_call(
-        self, namespace: str, name: str, payload: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Skill call with token handling and one retry after refresh."""
+    async def _call(self, action: str, post_data: dict[str, Any] | None = None) -> Any:
+        """Authenticated call with one automatic re-login on session expiry."""
         async with self._lock:
-            await self._ensure_token()
+            if not self.sid:
+                await self.async_login()
         try:
-            return await self._skill_call(namespace, name, payload)
-        except _TokenExpired:
-            _LOGGER.debug("Access token rejected, refreshing and retrying once")
+            return await self._request(action, post_data)
+        except _SessionInvalid:
+            _LOGGER.debug("Session expired, renewing and retrying once")
             async with self._lock:
                 await self.async_refresh_token()
             try:
-                return await self._skill_call(namespace, name, payload)
-            except _TokenExpired as err:
+                return await self._request(action, post_data)
+            except _SessionInvalid as err:
                 raise LedvanceAuthError(str(err)) from err
 
     # =====================================================================
     # Devices
     # =====================================================================
     @staticmethod
-    def _parse_device(item: dict[str, Any]) -> LedvanceDevice:
-        data = dict(item.get("data") or {})
+    def _category(schema: list[dict[str, Any]]) -> str:
+        codes = {item.get("code", "") for item in schema}
+        if codes & set(_BRIGHT_CODES + _TEMP_CODES + _COLOUR_CODES) or "switch_led" in codes:
+            return CATEGORY_LIGHT
+        if any(c.startswith("switch") for c in codes):
+            return CATEGORY_SWITCH
+        return CATEGORY_UNSUPPORTED
+
+    async def _load_device(self, dev_id: str) -> LedvanceDevice:
+        raw = await self._call("tuya.m.device.get", {"devId": dev_id})
+        schema = raw.get("schema", [])
+        if isinstance(schema, str):
+            schema = json.loads(schema)
         return LedvanceDevice(
-            device_id=str(item["id"]),
-            name=str(item.get("name") or item["id"]),
-            category=str(item.get("ha_type") or item.get("dev_type") or "switch"),
-            online=_truthy(data.get("online", True)),
-            status=data,
+            device_id=raw["devId"],
+            gateway_id=raw.get("gwId", raw["devId"]),
+            name=raw.get("name") or raw["devId"],
+            category=self._category(schema),
+            online=_truthy(raw.get("isOnline", False)),
+            schema=schema,
+            dps={str(k): v for k, v in (raw.get("dps") or {}).items()},
         )
 
-    async def async_get_devices(self) -> dict[str, LedvanceDevice]:
-        """Return all devices keyed by device_id with fresh state.
+    async def _discover(self) -> dict[str, LedvanceDevice]:
+        groups = await self._call("tuya.m.location.list") or []
+        devices: dict[str, LedvanceDevice] = {}
+        for group in groups:
+            gid = str(group.get("groupId") or group.get("locationId") or "")
+            if not gid:
+                continue
+            listing = await self._call("tuya.m.my.group.device.list", {"gid": gid})
+            for item in listing or []:
+                dev_id = item.get("devId")
+                if not dev_id or dev_id in devices:
+                    continue
+                try:
+                    devices[dev_id] = await self._load_device(dev_id)
+                except LedvanceApiError as err:
+                    _LOGGER.warning("Skipping device %s: %s", dev_id, err)
+        return devices
 
-        A full discovery is done on first call and every
-        DISCOVERY_INTERVAL_SECONDS (the gateway rate-limits it); in between,
-        each known device is queried individually.
-        """
+    async def async_get_devices(self) -> dict[str, LedvanceDevice]:
+        """Return all devices keyed by device_id with fresh state."""
         now = time.time()
         if not self._devices or now - self._last_discovery >= DISCOVERY_INTERVAL_SECONDS:
-            try:
-                payload = await self._authed_call("discovery", "Discovery", {})
-            except LedvanceApiError as err:
-                if not self._devices:
-                    raise
-                _LOGGER.debug("Discovery failed (%s), using per-device queries", err)
-            else:
-                devices = [self._parse_device(d) for d in payload.get("devices", [])]
-                self._devices = {d.device_id: d for d in devices}
-                self._last_discovery = now
-                return dict(self._devices)
+            self._devices = await self._discover()
+            self._last_discovery = now
+            _LOGGER.debug("Discovered %d device(s)", len(self._devices))
+            return dict(self._devices)
 
         results = await asyncio.gather(
-            *(self._query_device(dev) for dev in self._devices.values()),
+            *(self._refresh_state(dev) for dev in self._devices.values()),
             return_exceptions=True,
         )
         for res in results:
             if isinstance(res, (LedvanceAuthError, LedvanceConnectionError)):
                 raise res
             if isinstance(res, Exception):
-                _LOGGER.debug("Device query failed: %s", res)
+                _LOGGER.debug("State refresh failed: %s", res)
         return dict(self._devices)
 
-    async def _query_device(self, device: LedvanceDevice) -> None:
-        payload = await self._authed_call(
-            "query", "QueryDevice", {"devId": device.device_id, "value": 1}
-        )
-        data = payload.get("data")
-        if isinstance(data, dict):
-            device.status.update(data)
-            if "online" in data:
-                device.online = _truthy(data["online"])
+    async def _refresh_state(self, device: LedvanceDevice) -> None:
+        result = await self._call("tuya.m.device.dp.get", {"devId": device.device_id})
+        if isinstance(result, dict):
+            device.dps.update({str(k): v for k, v in result.items()})
 
     # =====================================================================
     # Commands
     # =====================================================================
-    async def _control(self, device_id: str, action: str, value: Any) -> None:
-        await self._authed_call(
-            "control", action, {"devId": device_id, "value": value}
-        )
-
     async def async_send_command(
         self, device_id: str, commands: dict[str, Any]
     ) -> None:
@@ -429,32 +581,13 @@ class LedvanceCloudClient:
         Supported keys: ``power`` (bool), ``brightness`` (1-255),
         ``color_temp_kelvin`` (int), ``rgb_color`` ((r, g, b)).
         """
-        if "power" in commands and not commands["power"]:
-            await self._control(device_id, "turnOnOff", 0)
+        device = self._devices.get(device_id)
+        if device is None:
+            raise LedvanceApiError(f"Unknown device {device_id}")
+        dps = device.build_dps(commands)
+        if not dps:
             return
-
-        if commands.get("power"):
-            await self._control(device_id, "turnOnOff", 1)
-
-        if "rgb_color" in commands:
-            hue, sat, _ = _rgb_to_hsv_cloud(commands["rgb_color"])
-            bright = round(int(commands.get("brightness", 255)) * 100 / 255)
-            await self._control(
-                device_id,
-                "colorSet",
-                {"hue": hue, "saturation": sat, "brightness": max(10, bright)},
-            )
-        elif "color_temp_kelvin" in commands:
-            await self._control(
-                device_id,
-                "colorTemperatureSet",
-                kelvin_to_tuya(commands["color_temp_kelvin"]),
-            )
-            if "brightness" in commands:
-                await self._set_brightness(device_id, commands["brightness"])
-        elif "brightness" in commands:
-            await self._set_brightness(device_id, commands["brightness"])
-
-    async def _set_brightness(self, device_id: str, brightness: int) -> None:
-        percent = max(10, min(100, round(int(brightness) * 100 / 255)))
-        await self._control(device_id, "brightnessSet", percent)
+        await self._call(
+            "tuya.m.device.dp.publish",
+            {"devId": device_id, "gwId": device.gateway_id, "dps": json.dumps(dps)},
+        )

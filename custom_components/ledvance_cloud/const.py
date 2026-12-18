@@ -15,47 +15,50 @@ REGIONS = [REGION_EU, REGION_US]
 DEFAULT_REGION = REGION_EU
 
 # ---------------------------------------------------------------------------
-# ENDPOINT ASSUMPTIONS (single place to change)
+# PROTOCOL CONSTANTS (single place to change)
 # ---------------------------------------------------------------------------
-# LEDVANCE SMART+ WiFi is a Tuya OEM platform. There is no public Ledvance API,
-# so this integration uses the "HomeAssistant skill" gateway of the Tuya
-# platform (the same one used by the legacy Home Assistant Tuya integration and
-# the open-source `tuyaha` client). It accepts the app account's email +
-# password directly, so no IoT-platform keys / local keys / IPs are needed.
-# If Ledvance/Tuya move these hosts, change them here only.
+# The LEDVANCE SMART+ iOS/Android app logs in against the Tuya mobile API
+# (observed: a1.tuyaeu.com) using LEDVANCE's own OEM app credentials. The
+# endpoint, request signing and credentials below follow the open-source
+# project https://github.com/buggedcom/hass-ledvance (MIT, see NOTICE).
 REGION_ENDPOINTS: dict[str, str] = {
-    REGION_EU: "https://px1.tuyaeu.com",
-    REGION_US: "https://px1.tuyaus.com",
+    REGION_EU: "https://a1.tuyaeu.com/api.json",
+    REGION_US: "https://a1.tuyaus.com/api.json",
 }
 
-# Phone country code sent with the login (the gateway needs one). It only has
-# to be a valid code that routes to the right data centre for the region.
-REGION_COUNTRY_CODES: dict[str, str] = {
-    REGION_EU: "40",
-    REGION_US: "1",
+# Country code sent with the e-mail login. Any valid code works for routing to
+# the regional data centre; it is not shown in the UI.
+REGION_COUNTRY_CODES: dict[str, int] = {
+    REGION_EU: 40,
+    REGION_US: 1,
 }
 
-# Account "bizType" values tried in order at login. Ledvance SMART+ accounts
-# live on the Tuya platform; depending on the app generation, one of these
-# schema names is accepted. The first that works is remembered.
-BIZ_TYPES: tuple[str, ...] = ("smart_life", "tuya")
+# LEDVANCE SMART+ OEM app credentials (extracted from the public app by the
+# hass-ledvance project). Used to sign every request.
+TUYA_CLIENT_ID = "fx3fvkvusmw45d7jn8xh"
+TUYA_SECRET_KEY = (
+    "A_armptsqyfpxa4ftvtc739ardncett3uy_cgqx3ku34mh5qdesd7fcaru3gx7tyurr"
+)
+TUYA_DEVICE_ID = "5fe5abb36728cce7b9cd2185625edccbd6d9bd787e40"
+TUYA_USER_AGENT = "TY-UA=APP/Android/1.1.6/SDK/null"
+TUYA_APP_VERSION = "1.1.6"
+TUYA_SDK_VERSION = "3.10.0"
 
 DEFAULT_SCAN_INTERVAL = timedelta(seconds=30)
 
-# The gateway rate-limits full discovery (device list); between discoveries
-# per-device state queries are used instead.
+# Full device list/schema is re-read this often; between those, only the
+# lightweight per-device DPS state is polled.
 DISCOVERY_INTERVAL_SECONDS = 600
 
 REQUEST_TIMEOUT_SECONDS = 15
 
-# Colour temperature range (Kelvin) exposed to Home Assistant. The cloud uses a
-# 1000..10000 scale (1000 = warmest, 10000 = coolest) that is mapped linearly
-# onto this range.
+# Colour temperature range (Kelvin) exposed to Home Assistant. The device's
+# own scale (typically 0..1000, 0 = warm) is mapped linearly onto this range.
 MIN_KELVIN = 2700
 MAX_KELVIN = 6500
-TUYA_CT_MIN = 1000
-TUYA_CT_MAX = 10000
 
-# Device categories (Tuya "ha_type") handled by each platform.
+# Device categories (derived from the device schema).
 CATEGORY_LIGHT = "light"
-CATEGORIES_IGNORED = {"scene"}
+CATEGORY_SWITCH = "switch"
+CATEGORY_UNSUPPORTED = "unsupported"
+CATEGORIES_IGNORED = {CATEGORY_UNSUPPORTED}
