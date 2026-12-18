@@ -2,29 +2,24 @@
   "config": {
     "step": {
       "user": {
-        "title": "Ledvance SMART+ session",
-        "description": "Enter the `sessionid` header value the SMART+ app sends to eucloud.ledvanceiot.com. No IP addresses or local keys are needed.",
+        "title": "Ledvance SMART+ account",
+        "description": "Sign in with the account you use in the Ledvance SMART+ app.",
         "data": {
-          "sessionid": "Session ID (JWT)",
-          "appid": "App ID",
+          "email": "Email",
+          "password": "Password",
           "region": "Region"
-        },
-        "data_description": {
-          "appid": "Leave the default unless your app uses a different value."
         }
       },
       "reauth_confirm": {
-        "title": "Session expired",
-        "description": "The Ledvance session is no longer valid. Enter a fresh `sessionid`.",
+        "title": "Reauthenticate Ledvance SMART+",
+        "description": "Your login for {email} is no longer valid. Enter your password again.",
         "data": {
-          "sessionid": "Session ID (JWT)",
-          "appid": "App ID",
-          "region": "Region"
+          "password": "Password"
         }
       }
     },
     "error": {
-      "invalid_auth": "The session ID is invalid or has expired.",
+      "invalid_auth": "Invalid email or password.",
       "cannot_connect": "Could not connect to the Ledvance cloud.",
       "unknown": "Unexpected error."
     },

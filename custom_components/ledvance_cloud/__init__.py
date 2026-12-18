@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from homeassistant.const import Platform
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import LedvanceCloudClient
-from .const import CONF_APPID, CONF_REGION, CONF_SESSIONID, DEFAULT_APPID
+from .const import CONF_REGION
 from .coordinator import LedvanceConfigEntry, LedvanceCoordinator
 
 PLATFORMS: list[Platform] = [Platform.LIGHT, Platform.SWITCH]
@@ -17,8 +17,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LedvanceConfigEntry) -> 
     """Set up the integration from a config entry."""
     client = LedvanceCloudClient(
         async_get_clientsession(hass),
-        entry.data[CONF_SESSIONID],
-        entry.data.get(CONF_APPID) or DEFAULT_APPID,
+        entry.data[CONF_EMAIL],
+        entry.data[CONF_PASSWORD],
         entry.data[CONF_REGION],
     )
     coordinator = LedvanceCoordinator(hass, entry, client)

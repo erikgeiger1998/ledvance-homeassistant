@@ -8,8 +8,6 @@ DOMAIN = "ledvance_cloud"
 MANUFACTURER = "LEDVANCE"
 
 CONF_REGION = "region"
-CONF_SESSIONID = "sessionid"
-CONF_APPID = "appid"
 
 REGION_EU = "EU"
 REGION_US = "US"
@@ -19,29 +17,37 @@ DEFAULT_REGION = REGION_EU
 # ---------------------------------------------------------------------------
 # PROTOCOL CONSTANTS (single place to change)
 # ---------------------------------------------------------------------------
-# The LEDVANCE SMART+ app talks to LEDVANCE's own cloud (observed via a proxy
-# capture of the iOS app). Requests carry a `sessionid` JWT header plus an
-# `appid` header; there is no signing.
-# NOTE: the US host is an assumption (mirrors the EU naming); change it here.
-REGION_BASE_URLS: dict[str, str] = {
-    REGION_EU: "https://eucloud.ledvanceiot.com",
-    REGION_US: "https://uscloud.ledvanceiot.com",
+# The LEDVANCE SMART+ iOS/Android app logs in against the Tuya mobile API
+# (observed: a1.tuyaeu.com) using LEDVANCE's own OEM app credentials. The
+# endpoint, request signing and credentials below follow the open-source
+# project https://github.com/buggedcom/hass-ledvance (MIT, see NOTICE).
+REGION_ENDPOINTS: dict[str, str] = {
+    REGION_EU: "https://a1.tuyaeu.com/api.json",
+    REGION_US: "https://a1.tuyaus.com/api.json",
 }
 
-DEFAULT_APPID = "ed7ed022c36943d59f14a2f4fef587e6"
-DEFAULT_USER_AGENT = (
-    "smartunify/2.1.47 (com.ledvance.smartunify; build:26092901; iOS 27.3.0) "
-    "Alamofire/5.12.0"
-)
+# Country code sent with the e-mail login. Any valid code works for routing to
+# the regional data centre; it is not shown in the UI.
+REGION_COUNTRY_CODES: dict[str, int] = {
+    REGION_EU: 49,
+    REGION_US: 1,
+}
 
-PATH_FAMILY_LIST = "/v3/family/list"
-PATH_FAMILY_DETAIL = "/v3/family/{family_id}/detail"
-PATH_FAMILY_DEVICES = "/v3/devices/resources/family"
-PATH_GROUPS = "/api/groups"
+# LEDVANCE SMART+ OEM app credentials (extracted from the public app by the
+# hass-ledvance project). Used to sign every request.
+TUYA_CLIENT_ID = "fx3fvkvusmw45d7jn8xh"
+TUYA_SECRET_KEY = (
+    "A_armptsqyfpxa4ftvtc739ardncett3uy_cgqx3ku34mh5qdesd7fcaru3gx7tyurr"
+)
+TUYA_DEVICE_ID = "5fe5abb36728cce7b9cd2185625edccbd6d9bd787e40"
+TUYA_USER_AGENT = "TY-UA=APP/Android/1.1.6/SDK/null"
+TUYA_APP_VERSION = "1.1.6"
+TUYA_SDK_VERSION = "3.10.0"
 
 DEFAULT_SCAN_INTERVAL = timedelta(seconds=30)
 
-# The family list is re-read this often; devices are read on every poll.
+# Full device list/schema is re-read this often; between those, only the
+# lightweight per-device DPS state is polled.
 DISCOVERY_INTERVAL_SECONDS = 600
 
 REQUEST_TIMEOUT_SECONDS = 15
@@ -51,7 +57,7 @@ REQUEST_TIMEOUT_SECONDS = 15
 MIN_KELVIN = 2700
 MAX_KELVIN = 6500
 
-# Device categories (derived from the device data).
+# Device categories (derived from the device schema).
 CATEGORY_LIGHT = "light"
 CATEGORY_SWITCH = "switch"
 CATEGORY_UNSUPPORTED = "unsupported"

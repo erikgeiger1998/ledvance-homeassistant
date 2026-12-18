@@ -22,10 +22,8 @@ logger:
     custom_components.ledvance_cloud: debug
 ```
 
-## Authentication (sessionid)
+## Authentication
 
-The integration authenticates like the SMART+ app: with the `sessionid` (JWT) header sent to `eucloud.ledvanceiot.com`.
-Enter that value (and optionally the `appid`) when adding the integration. No IP addresses, `local_key` values or Tuya developer keys are needed.
-When the session expires, Home Assistant asks for a new one (reauth).
-
-**Status:** devices and their state are read; controlling them (turning lights on/off, dimming) is not implemented yet because the app's control request has not been captured.
+Sign in with your LEDVANCE SMART+ email and password (the same login the app uses; the protocol follows the MIT-licensed
+[hass-ledvance](https://github.com/buggedcom/hass-ledvance), see `NOTICE`). No IP addresses, `local_key` values or Tuya developer keys are needed.
+Devices are controlled through the cloud by device ID. If the password changes, Home Assistant asks for it again (reauth).
