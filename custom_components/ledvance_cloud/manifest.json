@@ -1,0 +1,11 @@
+{
+  "domain": "ledvance_cloud",
+  "name": "Ledvance SMART+ Cloud",
+  "version": "1.0.0",
+  "codeowners": [],
+  "config_flow": true,
+  "documentation": "https://github.com/erikgeiger1998/ledvance-ha",
+  "issue_tracker": "https://github.com/erikgeiger1998/ledvance-ha/issues",
+  "iot_class": "cloud_polling",
+  "requirements": []
+}
